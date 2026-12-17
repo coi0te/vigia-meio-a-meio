@@ -1,0 +1,119 @@
+# Vigia do site Meio a Meio
+# Verifica o site a cada 5 minutos e avisa no WhatsApp (CallMeBot) quando cair e quando voltar.
+# Os contatos ficam no "Secret" CONTATOS, um por linha:   Nome, +5585999999999, CODIGO_DO_CALLMEBOT
+name: Vigia do site
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'          # a cada 5 minutos (o GitHub pode atrasar alguns minutos)
+  workflow_dispatch:                # botão "Run workflow" para testar
+    inputs:
+      teste:
+        description: 'Mandar uma mensagem de teste no WhatsApp de todos'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write                   # para guardar o estado (no ar / fora do ar) no arquivo estado.json
+
+concurrency:
+  group: vigia
+  cancel-in-progress: false
+
+jobs:
+  vigiar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verificar o site e avisar no WhatsApp
+        env:
+          CONTATOS: ${{ secrets.CONTATOS }}
+          SITE: ${{ vars.SITE || 'https://meioameio.com.br/saude' }}
+          TESTE: ${{ github.event_name == 'workflow_dispatch' && inputs.teste }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+
+          const SITE = process.env.SITE;
+          const TESTE = process.env.TESTE === 'true';
+          const API = process.env.CALLMEBOT_URL || 'https://api.callmebot.com/whatsapp.php';
+          const ARQ = 'estado.json';
+          const esperar = (ms) => new Promise(r => setTimeout(r, ms));
+          const agora = new Date();
+          const hora = (d) => new Date(d).toLocaleString('pt-BR', { timeZone: 'America/Fortaleza', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+          const minutos = (desde) => Math.max(1, Math.round((agora - new Date(desde)) / 60000));
+          const duracao = (m) => m < 60 ? m + ' min' : Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0');
+
+          // Contatos: "Nome, +5585999999999, codigo" (um por linha)
+          const contatos = (process.env.CONTATOS || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'))
+            .map(l => { const p = l.split(/[;,]/).map(s => s.trim()); return { nome: p[0], tel: (p[1] || '').replace(/[^\d+]/g, ''), chave: p[2] }; })
+            .filter(c => c.tel && c.chave);
+          if (!contatos.length) { console.log('::error::Nenhum contato no Secret CONTATOS. Veja as instruções no começo do arquivo.'); process.exit(1); }
+
+          async function checar() {
+            let erro = '';
+            for (let i = 1; i <= 3; i++) {                      // 3 tentativas para não dar alarme falso
+              try {
+                const r = await fetch(SITE, { signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'vigia-meio-a-meio' } });
+                const corpo = (await r.text()).trim();
+                if (r.ok && corpo === 'ok') return { ok: true };
+                erro = r.status === 503 ? 'banco de dados com problema' : 'resposta inesperada (código ' + r.status + ')';
+              } catch (e) { erro = e.name === 'TimeoutError' ? 'o site não respondeu em 15 segundos' : 'sem conexão com o servidor'; }
+              if (i < 3) await esperar(20000);
+            }
+            return { ok: false, erro };
+          }
+
+          async function avisar(texto) {
+            let enviados = 0;
+            for (const c of contatos) {
+              try {
+                const url = API + '?phone=' + encodeURIComponent(c.tel) + '&apikey=' + encodeURIComponent(c.chave) + '&text=' + encodeURIComponent(texto);
+                const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+                const resp = await r.text();
+                const ok = r.ok && !/error|invalid|not\s+allowed/i.test(resp.slice(0, 400));
+                console.log((ok ? 'Enviado para ' : '::warning::Falhou para ') + c.nome + ' (final ' + c.tel.slice(-4) + ')');
+                if (ok) enviados++;
+              } catch (e) { console.log('::warning::Falhou para ' + c.nome + ': ' + e.message); }
+              await esperar(4000);                              // espaço entre mensagens
+            }
+            if (!enviados) { console.log('::error::Nenhuma mensagem de WhatsApp foi enviada. Confira os códigos do CallMeBot.'); process.exitCode = 1; }
+            return enviados;
+          }
+
+          let estado = { situacao: 'no_ar' };
+          try { estado = JSON.parse(fs.readFileSync(ARQ, 'utf8')); } catch {}
+          const antes = JSON.stringify(estado);
+          const r = await checar();
+          console.log('Site: ' + (r.ok ? 'no ar' : 'FORA DO AR (' + r.erro + ')'));
+
+          if (TESTE) {
+            await avisar('✅ *Teste do vigia Meio a Meio*\nOs alertas estão funcionando para você.\nSite agora: ' + (r.ok ? 'no ar 🟢' : 'fora do ar 🔴 (' + r.erro + ')'));
+          }
+          // só marca como avisado se pelo menos uma mensagem saiu; senão tenta de novo na próxima verificação
+          if (!r.ok && estado.situacao !== 'fora') {
+            if (await avisar('🔴 *Meio a Meio fora do ar*\nDesde: ' + hora(agora) + '\nProblema: ' + r.erro + '\nVou avisar quando voltar.'))
+              estado = { ...estado, situacao: 'fora', desde: agora.toISOString(), ultimo_aviso: agora.toISOString(), erro: r.erro };
+          } else if (!r.ok && minutos(estado.ultimo_aviso || estado.desde) >= 60) {
+            if (await avisar('⚠️ *Meio a Meio continua fora do ar*\nHá ' + duracao(minutos(estado.desde)) + ' (desde ' + hora(estado.desde) + ')\nProblema: ' + r.erro))
+              estado = { ...estado, ultimo_aviso: agora.toISOString(), erro: r.erro };
+          } else if (r.ok && estado.situacao === 'fora') {
+            if (await avisar('🟢 *Meio a Meio voltou ao ar*\nFicou fora por ' + duracao(minutos(estado.desde)) + ' (desde ' + hora(estado.desde) + ').'))
+              estado = { situacao: 'no_ar', ultima_queda: estado.desde, voltou: agora.toISOString() };
+          }
+          // uma atualização por mês mantém o vigia ligado (o GitHub desliga após 60 dias sem atividade)
+          const mes = agora.toISOString().slice(0, 7);
+          if (estado.mes_ativo !== mes) estado.mes_ativo = mes;
+          if (JSON.stringify(estado) !== antes) fs.writeFileSync(ARQ, JSON.stringify(estado, null, 2) + '\n');
+          JS
+
+      - name: Guardar o estado
+        run: |
+          git config user.name "vigia-meio-a-meio"
+          git config user.email "vigia-meio-a-meio@users.noreply.github.com"
+          if [ -f estado.json ]; then
+            git add estado.json
+            git diff --cached --quiet || (git commit -m "vigia: estado atualizado" && git push)
+          fi
